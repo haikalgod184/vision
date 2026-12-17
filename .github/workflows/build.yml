@@ -27,6 +27,8 @@ jobs:
           pluginManagement {
               repositories {
                   google()
+                  // Mirror Google dulu: Maven Central sering memblokir/membatasi server GitHub (error 403/429).
+                  maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
                   mavenCentral()
                   gradlePluginPortal()
               }
@@ -34,6 +36,7 @@ jobs:
           dependencyResolutionManagement {
               repositories {
                   google()
+                  maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
                   mavenCentral()
               }
           }
@@ -923,7 +926,7 @@ jobs:
               echo "Screenshot bagian ini dan kirim ke Claude."
               echo '```'
               grep -E "^e: " build.log | head -15 || true
-              grep -A6 "What went wrong" build.log | head -15 || true
+              awk '/^\* What went wrong:/{f=1} /^\* Try:/{f=0} f' build.log | head -30
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
             exit "$code"
