@@ -1,0 +1,946 @@
+# OMNIVISION CORE: satu file, satu tempel.
+# File ini menulis seluruh proyek Android, meng-compile APK di server GitHub,
+# lalu menerbitkannya di tab Releases. Kunci tanda tangan di dalamnya bersifat
+# publik: cukup untuk tes pribadi, jangan dipakai untuk rilis.
+name: Build OMNIVISION CORE
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Tulis proyek
+        run: |
+          mkdir -p app/src/main/java/com/omnivision/core app/src/main/res/values
+          cat > settings.gradle.kts <<'OMNI_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "OmniVisionCore"
+          include(":app")
+          OMNI_EOF
+          cat > build.gradle.kts <<'OMNI_EOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          OMNI_EOF
+          cat > gradle.properties <<'OMNI_EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          OMNI_EOF
+          cat > app/build.gradle.kts <<'OMNI_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          val buildNumber: Int = (project.findProperty("buildNumber") as String?)?.toIntOrNull() ?: 1
+
+          android {
+              namespace = "com.omnivision.core"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.omnivision.core"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = buildNumber
+                  versionName = "0.2.$buildNumber"
+              }
+
+              signingConfigs {
+                  create("omni") {
+                      storeFile = file("omnivision.keystore")
+                      storePassword = "omnivision"
+                      keyAlias = "omnivision"
+                      keyPassword = "omnivision"
+                  }
+              }
+
+              buildTypes {
+                  getByName("debug") {
+                      signingConfig = signingConfigs.getByName("omni")
+                  }
+              }
+
+              buildFeatures {
+                  buildConfig = true
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.15.0")
+              implementation("androidx.activity:activity-ktx:1.9.3")
+              implementation("androidx.lifecycle:lifecycle-livedata-core:2.8.7")
+
+              val camerax = "1.4.2"
+              implementation("androidx.camera:camera-core:$camerax")
+              implementation("androidx.camera:camera-camera2:$camerax")
+              implementation("androidx.camera:camera-lifecycle:$camerax")
+              implementation("androidx.camera:camera-view:$camerax")
+          }
+          OMNI_EOF
+          cat > app/src/main/AndroidManifest.xml <<'OMNI_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.CAMERA" />
+
+              <uses-feature
+                  android:name="android.hardware.camera"
+                  android:required="false" />
+              <uses-feature
+                  android:name="android.hardware.camera.flash"
+                  android:required="false" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+
+          </manifest>
+          OMNI_EOF
+          cat > app/src/main/res/values/strings.xml <<'OMNI_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">OMNIVISION CORE</string>
+          </resources>
+          OMNI_EOF
+          cat > app/src/main/java/com/omnivision/core/CameraEngine.kt <<'OMNI_EOF'
+          package com.omnivision.core
+
+          import androidx.activity.ComponentActivity
+          import androidx.camera.core.Camera
+          import androidx.camera.core.CameraSelector
+          import androidx.camera.core.ImageAnalysis
+          import androidx.camera.core.ImageProxy
+          import androidx.camera.core.Preview
+          import androidx.camera.core.TorchState
+          import androidx.camera.lifecycle.ProcessCameraProvider
+          import androidx.camera.view.PreviewView
+          import androidx.core.content.ContextCompat
+          import java.util.concurrent.ExecutorService
+          import java.util.concurrent.Executors
+
+          /** Hasil ukur nyata dari kamera. Nilai 0 atau -1 berarti belum ada data. */
+          data class FrameStats(
+              val width: Int = 0,
+              val height: Int = 0,
+              val fps: Float = 0f,
+              val latencyMs: Float = 0f,
+              val luma: Int = -1
+          )
+
+          /**
+           * Modul LIVE VISION ENGINE.
+           * Preview dan analisis terikat ke siklus hidup Activity, jadi kamera dan
+           * pemrosesan berhenti otomatis saat layar tidak aktif.
+           */
+          class CameraEngine(
+              private val activity: ComponentActivity,
+              private val previewView: PreviewView,
+              private val onBound: () -> Unit
+          ) {
+              private var provider: ProcessCameraProvider? = null
+              private var camera: Camera? = null
+              private val executor: ExecutorService = Executors.newSingleThreadExecutor()
+
+              var useFront: Boolean = false
+                  private set
+
+              @Volatile
+              var stats: FrameStats = FrameStats()
+                  private set
+
+              @Volatile
+              var errorMessage: String? = null
+                  private set
+
+              // Hanya disentuh dari thread analisis.
+              private var windowStartNs = 0L
+              private var framesInWindow = 0
+              private var busyNs = 0L
+              private var lastLuma = -1
+
+              val hasFlash: Boolean
+                  get() = camera?.cameraInfo?.hasFlashUnit() == true
+
+              val zoomRatio: Float
+                  get() = camera?.cameraInfo?.zoomState?.value?.zoomRatio ?: 1f
+
+              val torchActive: Boolean
+                  get() = camera?.cameraInfo?.torchState?.value == TorchState.ON
+
+              fun start() {
+                  val future = ProcessCameraProvider.getInstance(activity)
+                  future.addListener({
+                      try {
+                          provider = future.get()
+                          bind()
+                      } catch (e: Exception) {
+                          errorMessage = "Kamera gagal dimulai: ${e.message}"
+                          onBound()
+                      }
+                  }, ContextCompat.getMainExecutor(activity))
+              }
+
+              fun flip() {
+                  useFront = !useFront
+                  bind()
+              }
+
+              fun setTorch(on: Boolean) {
+                  val c = camera ?: return
+                  if (c.cameraInfo.hasFlashUnit()) {
+                      c.cameraControl.enableTorch(on)
+                  }
+              }
+
+              fun setLinearZoom(value: Float) {
+                  camera?.cameraControl?.setLinearZoom(value.coerceIn(0f, 1f))
+              }
+
+              fun shutdown() {
+                  provider?.unbindAll()
+                  executor.shutdown()
+              }
+
+              private fun bind() {
+                  val p = provider ?: return
+                  errorMessage = null
+                  val selector = if (useFront) {
+                      CameraSelector.DEFAULT_FRONT_CAMERA
+                  } else {
+                      CameraSelector.DEFAULT_BACK_CAMERA
+                  }
+                  try {
+                      if (!p.hasCamera(selector)) {
+                          errorMessage = if (useFront) {
+                              "Kamera depan tidak ditemukan"
+                          } else {
+                              "Kamera belakang tidak ditemukan"
+                          }
+                      } else {
+                          val preview = Preview.Builder().build()
+                          preview.setSurfaceProvider(previewView.surfaceProvider)
+
+                          val analysis = ImageAnalysis.Builder()
+                              .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                              .build()
+                          analysis.setAnalyzer(executor) { image -> analyze(image) }
+
+                          p.unbindAll()
+                          camera = p.bindToLifecycle(activity, selector, preview, analysis)
+                          resetStats()
+                      }
+                  } catch (e: Exception) {
+                      errorMessage = "Gagal mengikat kamera: ${e.message}"
+                  }
+                  onBound()
+              }
+
+              private fun resetStats() {
+                  stats = FrameStats()
+                  executor.execute {
+                      windowStartNs = 0L
+                      framesInWindow = 0
+                      busyNs = 0L
+                      lastLuma = -1
+                  }
+              }
+
+              /** Berjalan di thread analisis. Semua angka diukur dari frame nyata. */
+              private fun analyze(image: ImageProxy) {
+                  val t0 = System.nanoTime()
+                  try {
+                      lastLuma = meanLuma(image)
+                      val t1 = System.nanoTime()
+
+                      if (windowStartNs == 0L) windowStartNs = t0
+                      framesInWindow++
+                      busyNs += t1 - t0
+
+                      val elapsed = t1 - windowStartNs
+                      if (elapsed >= 1_000_000_000L) {
+                          stats = FrameStats(
+                              width = image.width,
+                              height = image.height,
+                              fps = framesInWindow * 1_000_000_000f / elapsed,
+                              latencyMs = busyNs / framesInWindow / 1_000_000f,
+                              luma = lastLuma
+                          )
+                          windowStartNs = t1
+                          framesInWindow = 0
+                          busyNs = 0L
+                      }
+                  } finally {
+                      image.close()
+                  }
+              }
+
+              /** Rata-rata kecerahan (0..255) dari bidang Y, diambil tiap 8 piksel. */
+              private fun meanLuma(image: ImageProxy): Int {
+                  val plane = image.planes[0]
+                  val buf = plane.buffer
+                  val rowStride = plane.rowStride
+                  val pixelStride = plane.pixelStride
+                  val w = image.width
+                  val h = image.height
+                  var sum = 0L
+                  var count = 0
+                  var y = 0
+                  while (y < h) {
+                      var x = 0
+                      while (x < w) {
+                          val idx = y * rowStride + x * pixelStride
+                          if (idx < buf.limit()) {
+                              sum += buf.get(idx).toInt() and 0xFF
+                              count++
+                          }
+                          x += 8
+                      }
+                      y += 8
+                  }
+                  return if (count == 0) -1 else (sum / count).toInt()
+              }
+          }
+          OMNI_EOF
+          cat > app/src/main/java/com/omnivision/core/CrashLog.kt <<'OMNI_EOF'
+          package com.omnivision.core
+
+          import android.content.Context
+          import android.util.Log
+          import java.io.File
+
+          /**
+           * Menyimpan penyebab crash ke file lalu menampilkannya saat aplikasi dibuka lagi.
+           * Berguna karena pengembangan dilakukan tanpa komputer (tidak ada logcat).
+           * Disimpan hanya di penyimpanan internal aplikasi, tidak dikirim ke mana pun.
+           */
+          object CrashLog {
+              private const val FILE_NAME = "last_crash.txt"
+
+              fun install(context: Context) {
+                  val app = context.applicationContext
+                  val previous = Thread.getDefaultUncaughtExceptionHandler()
+                  Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+                      try {
+                          File(app.filesDir, FILE_NAME).writeText(
+                              "Thread: " + thread.name + "\n" + Log.getStackTraceString(error)
+                          )
+                      } catch (e: Exception) {
+                          // Jika gagal menulis, biarkan crash berjalan normal.
+                      }
+                      previous?.uncaughtException(thread, error)
+                  }
+              }
+
+              fun read(context: Context): String? {
+                  val f = File(context.filesDir, FILE_NAME)
+                  return if (f.exists()) f.readText() else null
+              }
+
+              fun clear(context: Context) {
+                  File(context.filesDir, FILE_NAME).delete()
+              }
+          }
+          OMNI_EOF
+          cat > app/src/main/java/com/omnivision/core/HudView.kt <<'OMNI_EOF'
+          package com.omnivision.core
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.RectF
+          import android.graphics.Typeface
+          import android.view.View
+
+          /** Lapisan HUD transparan: braket sudut, reticle tengah, dan panel data nyata. */
+          class HudView(context: Context) : View(context) {
+
+              var lines: List<String> = emptyList()
+              var status: String = ""
+
+              private val green = Color.parseColor("#39FF14")
+              private val cyan = Color.parseColor("#00E5FF")
+              private val density = resources.displayMetrics.density
+
+              private val bracketPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE
+                  strokeWidth = 2f * density
+                  color = green
+              }
+              private val reticlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE
+                  strokeWidth = 1.5f * density
+                  color = cyan
+              }
+              private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = green
+                  typeface = Typeface.MONOSPACE
+                  textSize = 12f * density
+              }
+              private val statusPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = cyan
+                  typeface = Typeface.MONOSPACE
+                  textSize = 12f * density
+              }
+              private val panelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.FILL
+                  color = Color.parseColor("#B3101412")
+              }
+              private val panelRect = RectF()
+
+              override fun onDraw(canvas: Canvas) {
+                  super.onDraw(canvas)
+                  val w = width.toFloat()
+                  val h = height.toFloat()
+                  val m = 12f * density
+                  val len = 28f * density
+
+                  // Braket sudut
+                  canvas.drawLine(m, m, m + len, m, bracketPaint)
+                  canvas.drawLine(m, m, m, m + len, bracketPaint)
+                  canvas.drawLine(w - m, m, w - m - len, m, bracketPaint)
+                  canvas.drawLine(w - m, m, w - m, m + len, bracketPaint)
+                  canvas.drawLine(m, h - m, m + len, h - m, bracketPaint)
+                  canvas.drawLine(m, h - m, m, h - m - len, bracketPaint)
+                  canvas.drawLine(w - m, h - m, w - m - len, h - m, bracketPaint)
+                  canvas.drawLine(w - m, h - m, w - m, h - m - len, bracketPaint)
+
+                  // Reticle tengah
+                  val cx = w / 2f
+                  val cy = h / 2f
+                  val r = 26f * density
+                  val gap = 8f * density
+                  canvas.drawCircle(cx, cy, r, reticlePaint)
+                  canvas.drawLine(cx - r - gap, cy, cx - gap, cy, reticlePaint)
+                  canvas.drawLine(cx + gap, cy, cx + r + gap, cy, reticlePaint)
+                  canvas.drawLine(cx, cy - r - gap, cx, cy - gap, reticlePaint)
+                  canvas.drawLine(cx, cy + gap, cx, cy + r + gap, reticlePaint)
+
+                  val fm = textPaint.fontMetrics
+                  val lineHeight = fm.descent - fm.ascent + 3f * density
+
+                  // Panel data
+                  if (lines.isNotEmpty()) {
+                      val pad = 8f * density
+                      var maxW = 0f
+                      for (s in lines) {
+                          maxW = maxOf(maxW, textPaint.measureText(s))
+                      }
+                      val panelLeft = m * 2f
+                      val panelTop = m * 2f
+                      panelRect.set(
+                          panelLeft,
+                          panelTop,
+                          panelLeft + maxW + pad * 2f,
+                          panelTop + lineHeight * lines.size + pad * 2f
+                      )
+                      canvas.drawRoundRect(panelRect, 8f * density, 8f * density, panelPaint)
+                      var y = panelTop + pad - fm.ascent
+                      for (s in lines) {
+                          canvas.drawText(s, panelLeft + pad, y, textPaint)
+                          y += lineHeight
+                      }
+                  }
+
+                  // Status kanan atas
+                  if (status.isNotEmpty()) {
+                      val sw = statusPaint.measureText(status)
+                      canvas.drawText(status, w - m * 2f - sw, m * 2f - fm.ascent, statusPaint)
+                  }
+              }
+          }
+          OMNI_EOF
+          cat > app/src/main/java/com/omnivision/core/MainActivity.kt <<'OMNI_EOF'
+          package com.omnivision.core
+
+          import android.Manifest
+          import android.app.ActivityManager
+          import android.app.AlertDialog
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.content.res.ColorStateList
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.Debug
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import androidx.activity.ComponentActivity
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.camera.view.PreviewView
+          import androidx.core.content.ContextCompat
+          import androidx.core.view.ViewCompat
+          import androidx.core.view.WindowInsetsCompat
+          import java.util.Locale
+
+          private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+          private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+
+          class MainActivity : ComponentActivity() {
+
+              private val green = Color.parseColor("#39FF14")
+              private val cyan = Color.parseColor("#00E5FF")
+              private val graphite = Color.parseColor("#E6151918")
+              private val handler = Handler(Looper.getMainLooper())
+
+              private lateinit var previewView: PreviewView
+              private lateinit var hud: HudView
+              private lateinit var engine: CameraEngine
+              private lateinit var btnFlip: Button
+              private lateinit var btnTorch: Button
+              private lateinit var zoomBar: SeekBar
+              private lateinit var permissionPanel: LinearLayout
+
+              private var cameraStarted = false
+              private var torchWanted = false
+              private var lastMemMs = 0L
+              private var memLine = "RAM     : --"
+              private var appLine = "APP     : --"
+
+              private val permissionLauncher =
+                  registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+                      if (granted) {
+                          startCamera()
+                      } else {
+                          permissionPanel.visibility = View.VISIBLE
+                      }
+                  }
+
+              private val ticker = object : Runnable {
+                  override fun run() {
+                      updateHud()
+                      handler.postDelayed(this, 250L)
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  CrashLog.install(this)
+                  setContentView(buildUi())
+                  engine = CameraEngine(this, previewView) { refreshControls() }
+                  if (hasCameraPermission()) {
+                      startCamera()
+                  } else {
+                      permissionLauncher.launch(Manifest.permission.CAMERA)
+                  }
+                  showLastCrashIfAny()
+              }
+
+              /** Jika sesi sebelumnya crash, tampilkan penyebabnya supaya bisa di-screenshot. */
+              private fun showLastCrashIfAny() {
+                  val crash = CrashLog.read(this) ?: return
+                  AlertDialog.Builder(this)
+                      .setTitle("Crash sesi sebelumnya")
+                      .setMessage(crash.take(2500))
+                      .setPositiveButton("HAPUS") { _, _ -> CrashLog.clear(this) }
+                      .setNegativeButton("TUTUP", null)
+                      .show()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  handler.post(ticker)
+                  if (!cameraStarted && hasCameraPermission()) {
+                      startCamera()
+                  }
+                  if (cameraStarted) {
+                      refreshControls()
+                  }
+              }
+
+              override fun onPause() {
+                  // Kamera ditutup saat layar tidak aktif, jadi senter pasti mati.
+                  handler.removeCallbacks(ticker)
+                  torchWanted = false
+                  super.onPause()
+              }
+
+              override fun onDestroy() {
+                  engine.shutdown()
+                  super.onDestroy()
+              }
+
+              private fun hasCameraPermission(): Boolean {
+                  return ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+                      PackageManager.PERMISSION_GRANTED
+              }
+
+              private fun startCamera() {
+                  if (cameraStarted) return
+                  cameraStarted = true
+                  permissionPanel.visibility = View.GONE
+                  engine.start()
+              }
+
+              private fun openAppSettings() {
+                  val intent = Intent(
+                      Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                      Uri.fromParts("package", packageName, null)
+                  )
+                  startActivity(intent)
+              }
+
+              private fun dp(value: Int): Int {
+                  return (value * resources.displayMetrics.density).toInt()
+              }
+
+              private fun panelBackground(): GradientDrawable {
+                  val bg = GradientDrawable()
+                  bg.setColor(graphite)
+                  bg.setStroke(dp(1), green)
+                  bg.setCornerRadius(dp(12).toFloat())
+                  return bg
+              }
+
+              private fun styledButton(label: String): Button {
+                  val b = Button(this)
+                  b.text = label
+                  b.setAllCaps(false)
+                  b.setTextColor(green)
+                  b.typeface = Typeface.MONOSPACE
+                  b.textSize = 12f
+                  val bg = GradientDrawable()
+                  bg.setColor(Color.parseColor("#CC0B0E0D"))
+                  bg.setStroke(dp(1), green)
+                  bg.setCornerRadius(dp(10).toFloat())
+                  b.background = bg
+                  b.setPadding(dp(10), dp(8), dp(10), dp(8))
+                  return b
+              }
+
+              private fun buildUi(): View {
+                  val root = FrameLayout(this)
+                  root.setBackgroundColor(Color.BLACK)
+
+                  previewView = PreviewView(this)
+                  previewView.scaleType = PreviewView.ScaleType.FIT_CENTER
+                  root.addView(previewView, FrameLayout.LayoutParams(MATCH, MATCH))
+
+                  // Semua yang tampil di atas preview dijaga dari bilah sistem.
+                  val overlay = FrameLayout(this)
+                  root.addView(overlay, FrameLayout.LayoutParams(MATCH, MATCH))
+                  ViewCompat.setOnApplyWindowInsetsListener(overlay) { v, insets ->
+                      val bars = insets.getInsets(
+                          WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+                      )
+                      v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                      insets
+                  }
+
+                  hud = HudView(this)
+                  overlay.addView(hud, FrameLayout.LayoutParams(MATCH, MATCH))
+
+                  // Panel kontrol bawah
+                  val bar = LinearLayout(this)
+                  bar.orientation = LinearLayout.VERTICAL
+                  bar.background = panelBackground()
+                  bar.setPadding(dp(12), dp(10), dp(12), dp(10))
+
+                  val row = LinearLayout(this)
+                  row.orientation = LinearLayout.HORIZONTAL
+
+                  btnFlip = styledButton("BALIK KAMERA")
+                  btnFlip.setOnClickListener {
+                      torchWanted = false
+                      engine.flip()
+                  }
+                  btnTorch = styledButton("SENTER: MATI")
+                  btnTorch.setOnClickListener {
+                      torchWanted = !torchWanted
+                      engine.setTorch(torchWanted)
+                      btnTorch.text = if (torchWanted) "SENTER: NYALA" else "SENTER: MATI"
+                  }
+                  val lpFlip = LinearLayout.LayoutParams(0, WRAP, 1f)
+                  lpFlip.rightMargin = dp(8)
+                  row.addView(btnFlip, lpFlip)
+                  row.addView(btnTorch, LinearLayout.LayoutParams(0, WRAP, 1f))
+                  bar.addView(row, LinearLayout.LayoutParams(MATCH, WRAP))
+
+                  val zoomRow = LinearLayout(this)
+                  zoomRow.orientation = LinearLayout.HORIZONTAL
+                  zoomRow.gravity = Gravity.CENTER_VERTICAL
+                  val zoomLabel = TextView(this)
+                  zoomLabel.text = "ZOOM"
+                  zoomLabel.setTextColor(green)
+                  zoomLabel.typeface = Typeface.MONOSPACE
+                  zoomLabel.textSize = 12f
+                  zoomBar = SeekBar(this)
+                  zoomBar.max = 100
+                  zoomBar.progressTintList = ColorStateList.valueOf(green)
+                  zoomBar.thumbTintList = ColorStateList.valueOf(cyan)
+                  zoomBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                          if (fromUser) {
+                              engine.setLinearZoom(progress / 100f)
+                          }
+                      }
+
+                      override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+
+                      override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+                  })
+                  zoomRow.addView(zoomLabel, LinearLayout.LayoutParams(WRAP, WRAP))
+                  zoomRow.addView(zoomBar, LinearLayout.LayoutParams(0, WRAP, 1f))
+                  val lpZoom = LinearLayout.LayoutParams(MATCH, WRAP)
+                  lpZoom.topMargin = dp(8)
+                  bar.addView(zoomRow, lpZoom)
+
+                  val lpBar = FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM)
+                  lpBar.setMargins(dp(8), dp(8), dp(8), dp(8))
+                  overlay.addView(bar, lpBar)
+
+                  // Panel izin kamera (tampil hanya jika izin ditolak)
+                  permissionPanel = LinearLayout(this)
+                  permissionPanel.orientation = LinearLayout.VERTICAL
+                  permissionPanel.background = panelBackground()
+                  permissionPanel.setPadding(dp(20), dp(20), dp(20), dp(20))
+                  permissionPanel.visibility = View.GONE
+
+                  val msg = TextView(this)
+                  msg.text = "IZIN KAMERA DIPERLUKAN\n\n" +
+                      "OMNIVISION CORE memakai kamera hanya saat layar ini terbuka. " +
+                      "Tidak merekam diam-diam dan tidak mengirim gambar ke mana pun."
+                  msg.setTextColor(green)
+                  msg.typeface = Typeface.MONOSPACE
+                  msg.textSize = 13f
+                  permissionPanel.addView(msg, LinearLayout.LayoutParams(MATCH, WRAP))
+
+                  val grant = styledButton("BERI IZIN")
+                  grant.setOnClickListener { permissionLauncher.launch(Manifest.permission.CAMERA) }
+                  val lpGrant = LinearLayout.LayoutParams(MATCH, WRAP)
+                  lpGrant.topMargin = dp(16)
+                  permissionPanel.addView(grant, lpGrant)
+
+                  val openSettings = styledButton("BUKA PENGATURAN")
+                  openSettings.setOnClickListener { openAppSettings() }
+                  val lpSettings = LinearLayout.LayoutParams(MATCH, WRAP)
+                  lpSettings.topMargin = dp(8)
+                  permissionPanel.addView(openSettings, lpSettings)
+
+                  val lpPanel = FrameLayout.LayoutParams(MATCH, WRAP, Gravity.CENTER)
+                  lpPanel.setMargins(dp(24), 0, dp(24), 0)
+                  overlay.addView(permissionPanel, lpPanel)
+
+                  return root
+              }
+
+              private fun refreshControls() {
+                  val flash = engine.hasFlash
+                  btnTorch.isEnabled = flash
+                  btnTorch.alpha = if (flash) 1f else 0.4f
+                  btnTorch.text = if (!flash) {
+                      "SENTER: N/A"
+                  } else if (torchWanted) {
+                      "SENTER: NYALA"
+                  } else {
+                      "SENTER: MATI"
+                  }
+                  zoomBar.progress = 0
+              }
+
+              /** Semua angka di HUD dibaca dari pengukuran nyata, bukan data contoh. */
+              private fun updateHud() {
+                  val now = System.currentTimeMillis()
+                  if (now - lastMemMs >= 1000L) {
+                      lastMemMs = now
+                      val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                      val mi = ActivityManager.MemoryInfo()
+                      am.getMemoryInfo(mi)
+                      val mb = 1024L * 1024L
+                      memLine = "RAM     : ${mi.availMem / mb} dari ${mi.totalMem / mb} MB bebas"
+                      appLine = "APP     : ${Debug.getPss() / 1024L} MB"
+                  }
+
+                  val s = engine.stats
+                  val live = s.fps > 0f
+                  val res = if (s.width > 0) "${s.width}x${s.height}" else "--"
+                  val fps = if (live) String.format(Locale.US, "%.1f", s.fps) else "--"
+                  val lat = if (live) String.format(Locale.US, "%.2f ms", s.latencyMs) else "--"
+                  val luma = if (s.luma >= 0) s.luma.toString() else "--"
+                  val zoom = String.format(Locale.US, "%.1fx", engine.zoomRatio)
+                  val camName = if (engine.useFront) "DEPAN" else "BELAKANG"
+                  val torchName = if (!engine.hasFlash) "N/A" else if (torchWanted) "NYALA" else "MATI"
+
+                  val err = engine.errorMessage
+                  if (err != null) {
+                      hud.lines = listOf("OMNIVISION CORE", err)
+                      hud.status = "[ SIAGA ]"
+                  } else {
+                      hud.lines = listOf(
+                          "OMNIVISION CORE v${BuildConfig.VERSION_NAME}",
+                          "KAMERA  : $camName",
+                          "ANALISIS: $res",
+                          "FPS     : $fps",
+                          "LATENSI : $lat",
+                          "LUMA    : $luma",
+                          "ZOOM    : $zoom",
+                          "SENTER  : $torchName",
+                          memLine,
+                          appLine
+                      )
+                      hud.status = if (live) "[ LIVE ]" else "[ MENUNGGU ]"
+                  }
+                  hud.invalidate()
+              }
+          }
+          OMNI_EOF
+          base64 -d > app/omnivision.keystore <<'OMNI_EOF'
+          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
+          JxA=
+          OMNI_EOF
+
+      - name: Siapkan Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Siapkan Android SDK
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "sdk.dir=$SDK" > local.properties
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-35" "build-tools;34.0.0"
+
+      - name: Build APK
+        run: |
+          curl -fsSL https://services.gradle.org/distributions/gradle-8.9-bin.zip -o "$RUNNER_TEMP/gradle.zip"
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          set +e
+          "$RUNNER_TEMP/gradle-8.9/bin/gradle" assembleDebug -PbuildNumber=${{ github.run_number }} --no-daemon --console=plain 2>&1 | tee build.log
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" -ne 0 ]; then
+            {
+              echo "### Build GAGAL"
+              echo "Screenshot bagian ini dan kirim ke Claude."
+              echo '```'
+              grep -E "^e: " build.log | head -15 || true
+              grep -A6 "What went wrong" build.log | head -15 || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit "$code"
+          fi
+
+      - name: Terbitkan APK
+        run: |
+          N="${{ github.run_number }}"
+          TAG="build-$N"
+          APK="omnivision-core-build$N.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$APK"
+          gh release create "$TAG" "$APK" --title "Build $N" --notes "APK debug OMNIVISION CORE build $N."
+          {
+            echo "### APK siap diunduh (build $N)"
+            echo "https://github.com/${{ github.repository }}/releases/download/$TAG/$APK"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # Simpan 5 rilis terakhir saja.
+          gh release list --limit 100 --json tagName --jq '.[5:][].tagName' | while read -r t; do
+            gh release delete "$t" --cleanup-tag --yes || true
+          done
